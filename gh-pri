@@ -1,0 +1,679 @@
+#!/bin/bash
+# gh-pri - gh CLI extension for PR review threads
+
+set -e
+
+# =============================================================================
+# Help functions
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+gh-pri - List and manage PR review threads
+
+Usage:
+  gh pri [list] <PR> [options]            List review threads
+  gh pri resolve <thread-id> [options]    Resolve a review thread
+  gh pri unresolve <thread-id> [options]  Unresolve a review thread
+  gh pri react <comment-id> <emoji>       React to a comment
+
+PR identification:
+  <number>                Bare PR number (repo auto-detected from git context)
+  <url>                   GitHub PR URL, optionally with #discussion_r<id> fragment
+  --repo <owner/repo>     Repository (overrides auto-detection)
+  --pr <number>           PR number (used with --repo or auto-detected repo)
+
+Run 'gh pri <subcommand> --help' for subcommand-specific options.
+
+Examples:
+  gh pri 42                               List threads in PR #42
+  gh pri list --unresolved 42             List only unresolved threads
+  gh pri https://github.com/o/r/pull/5    List threads from URL
+  gh pri resolve PRT_abc123               Resolve a specific thread
+  gh pri resolve --all --pr 42            Resolve all threads on PR #42
+  gh pri react PRRC_abc123 +1             Add thumbs up to a comment
+EOF
+    exit 0
+}
+
+usage_list() {
+    cat <<'EOF'
+Usage: gh pri [list] <PR> [options]
+
+List review threads on a pull request.
+
+PR identification:
+  <number>                Bare PR number (repo auto-detected from git context)
+  <url>                   GitHub PR URL, optionally with #discussion_r<id> fragment
+  --repo <owner/repo>     Repository (overrides auto-detection)
+  --pr <number>           PR number (used with --repo or auto-detected repo)
+
+Options:
+  --unresolved            Only show unresolved threads
+  --reviewer <name>       Filter by reviewer login
+  --context <lines>       Lines of code context around comment (default: 5)
+
+Examples:
+  gh pri 42                               List all threads in PR #42
+  gh pri --unresolved 42                  List only unresolved threads
+  gh pri --reviewer octocat 42            List threads from specific reviewer
+  gh pri --context 10 42                  Show 10 lines of code context
+  gh pri https://github.com/o/r/pull/5    List threads from URL
+EOF
+    exit 0
+}
+
+usage_resolve() {
+    cat <<'EOF'
+Usage: gh pri resolve <thread-id> [options]
+       gh pri resolve --all <PR>
+
+Resolve review threads on a pull request.
+
+Arguments:
+  <thread-id>             GraphQL node ID of the thread (from list output's thread_id)
+
+Options:
+  --all                   Resolve all unresolved threads on the PR
+
+PR identification (required with --all):
+  <number>                Bare PR number
+  <url>                   GitHub PR URL
+  --repo <owner/repo>     Repository
+  --pr <number>           PR number
+
+Examples:
+  gh pri resolve PRT_abc123               Resolve a specific thread
+  gh pri resolve --all 42                 Resolve all threads on PR #42
+  gh pri resolve --all --repo o/r --pr 5  Resolve all threads with explicit repo
+EOF
+    exit 0
+}
+
+usage_unresolve() {
+    cat <<'EOF'
+Usage: gh pri unresolve <thread-id> [options]
+       gh pri unresolve --all <PR>
+
+Unresolve review threads on a pull request.
+
+Arguments:
+  <thread-id>             GraphQL node ID of the thread (from list output's thread_id)
+
+Options:
+  --all                   Unresolve all resolved threads on the PR
+
+PR identification (required with --all):
+  <number>                Bare PR number
+  <url>                   GitHub PR URL
+  --repo <owner/repo>     Repository
+  --pr <number>           PR number
+
+Examples:
+  gh pri unresolve PRT_abc123             Unresolve a specific thread
+  gh pri unresolve --all 42               Unresolve all threads on PR #42
+EOF
+    exit 0
+}
+
+usage_react() {
+    cat <<'EOF'
+Usage: gh pri react <comment-id> <emoji> [--remove]
+
+Add or remove a reaction on a review comment.
+
+Arguments:
+  <comment-id>            GraphQL node ID of the comment (from list output's comment_id)
+  <emoji>                 One of: +1, -1, laugh, confused, heart, hooray, rocket, eyes
+
+Options:
+  --remove                Remove the reaction instead of adding it
+
+Examples:
+  gh pri react PRRC_abc123 +1             Add thumbs up
+  gh pri react PRRC_abc123 eyes           Add eyes reaction
+  gh pri react PRRC_abc123 +1 --remove    Remove thumbs up
+EOF
+    exit 0
+}
+
+# =============================================================================
+# Subcommand dispatch
+# =============================================================================
+
+# Show help if no arguments provided
+if [[ $# -eq 0 ]]; then
+    usage
+fi
+
+# Check for top-level help
+case "$1" in
+    -h|--help)
+        usage
+        ;;
+esac
+
+# Determine subcommand (default to list)
+SUBCOMMAND="list"
+case "$1" in
+    list)
+        SUBCOMMAND="list"
+        shift
+        ;;
+    resolve)
+        SUBCOMMAND="resolve"
+        shift
+        ;;
+    unresolve)
+        SUBCOMMAND="unresolve"
+        shift
+        ;;
+    react)
+        SUBCOMMAND="react"
+        shift
+        ;;
+esac
+
+# =============================================================================
+# Argument parsing
+# =============================================================================
+
+REPO=""
+PR_NUMBER=""
+URL=""
+COMMENT_ID=""
+UNRESOLVED=false
+REVIEWER=""
+CONTEXT_LINES=5
+THREAD_ID=""
+ALL=false
+COMMENT_NODE_ID=""
+REACTION=""
+REMOVE_REACTION=false
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -h|--help)
+            case "$SUBCOMMAND" in
+                list)      usage_list ;;
+                resolve)   usage_resolve ;;
+                unresolve) usage_unresolve ;;
+                react)     usage_react ;;
+            esac
+            ;;
+        --unresolved)
+            UNRESOLVED=true
+            shift
+            ;;
+        --reviewer)
+            REVIEWER="${2:?--reviewer requires a value}"
+            shift 2
+            ;;
+        --context)
+            CONTEXT_LINES="${2:?--context requires a value}"
+            shift 2
+            ;;
+        --repo)
+            REPO="${2:?--repo requires a value}"
+            shift 2
+            ;;
+        --pr)
+            PR_NUMBER="${2:?--pr requires a value}"
+            shift 2
+            ;;
+        --all)
+            ALL=true
+            shift
+            ;;
+        --remove)
+            REMOVE_REACTION=true
+            shift
+            ;;
+        https://*)
+            URL="$1"
+            shift
+            ;;
+        *)
+            # Positional argument handling based on subcommand
+            if [[ "$SUBCOMMAND" == "list" && "$1" =~ ^[0-9]+$ ]]; then
+                PR_NUMBER="$1"
+            elif [[ "$SUBCOMMAND" == "resolve" || "$SUBCOMMAND" == "unresolve" ]]; then
+                if [[ "$1" =~ ^[0-9]+$ && -z "$PR_NUMBER" ]]; then
+                    PR_NUMBER="$1"
+                elif [[ -z "$THREAD_ID" ]]; then
+                    THREAD_ID="$1"
+                else
+                    echo "Error: unrecognized argument: $1" >&2
+                    exit 1
+                fi
+            elif [[ "$SUBCOMMAND" == "react" ]]; then
+                if [[ -z "$COMMENT_NODE_ID" ]]; then
+                    COMMENT_NODE_ID="$1"
+                elif [[ -z "$REACTION" ]]; then
+                    REACTION="$1"
+                else
+                    echo "Error: unrecognized argument: $1" >&2
+                    exit 1
+                fi
+            else
+                echo "Error: unrecognized argument: $1" >&2
+                exit 1
+            fi
+            shift
+            ;;
+    esac
+done
+
+# =============================================================================
+# Repository resolution
+# =============================================================================
+
+# Determine if repo resolution is needed for this command
+needs_repo() {
+    case "$SUBCOMMAND" in
+        list) return 0 ;;
+        resolve|unresolve) [[ "$ALL" == "true" ]] && return 0 ;;
+    esac
+    return 1
+}
+
+# Parse URL if provided (extracts repo/PR/comment info)
+if [[ -n "$URL" ]]; then
+    if [[ -n "$REPO" || -n "$PR_NUMBER" ]]; then
+        echo "Error: cannot combine URL with --repo/--pr flags" >&2
+        exit 1
+    fi
+    if [[ "$URL" =~ ^https://github\.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
+        OWNER="${BASH_REMATCH[1]}"
+        REPO_NAME="${BASH_REMATCH[2]}"
+        REPO="${OWNER}/${REPO_NAME}"
+        PR_NUMBER="${BASH_REMATCH[3]}"
+    else
+        echo "Error: unrecognized GitHub PR URL format" >&2
+        exit 1
+    fi
+    if [[ "$URL" =~ \#discussion_r([0-9]+) ]]; then
+        COMMENT_ID="${BASH_REMATCH[1]}"
+    elif [[ "$URL" =~ \#r([0-9]+) ]]; then
+        COMMENT_ID="${BASH_REMATCH[1]}"
+    fi
+elif [[ -n "$REPO" ]]; then
+    # Explicit --repo flag
+    OWNER="${REPO%%/*}"
+    REPO_NAME="${REPO#*/}"
+elif needs_repo; then
+    # Auto-detect repo from git context (only when needed)
+    REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null) || true
+    if [[ -z "$REPO" ]]; then
+        echo "Error: could not detect repository. Use --repo <owner/repo> or run from inside a repo." >&2
+        exit 1
+    fi
+    OWNER="${REPO%%/*}"
+    REPO_NAME="${REPO#*/}"
+fi
+
+# =============================================================================
+# Argument validation
+# =============================================================================
+
+case "$SUBCOMMAND" in
+    list)
+        if [[ -z "$PR_NUMBER" ]]; then
+            echo "Error: PR number is required. Provide a number, URL, or --pr flag." >&2
+            echo "Run 'gh pri list --help' for usage." >&2
+            exit 1
+        fi
+        ;;
+    resolve|unresolve)
+        if [[ "$ALL" == "true" ]]; then
+            if [[ -z "$PR_NUMBER" ]]; then
+                echo "Error: --all requires a PR. Provide a number, URL, or --pr flag." >&2
+                echo "Run 'gh pri $SUBCOMMAND --help' for usage." >&2
+                exit 1
+            fi
+        elif [[ -z "$THREAD_ID" ]]; then
+            echo "Error: thread ID is required. Provide a GraphQL node ID or use --all." >&2
+            echo "Run 'gh pri $SUBCOMMAND --help' for usage." >&2
+            exit 1
+        fi
+        ;;
+    react)
+        if [[ -z "$COMMENT_NODE_ID" ]]; then
+            echo "Error: comment ID is required." >&2
+            echo "Run 'gh pri react --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -z "$REACTION" ]]; then
+            echo "Error: reaction is required. One of: +1, -1, laugh, confused, heart, hooray, rocket, eyes" >&2
+            echo "Run 'gh pri react --help' for usage." >&2
+            exit 1
+        fi
+        case "$REACTION" in
+            +1|-1|laugh|confused|heart|hooray|rocket|eyes) ;;
+            *)
+                echo "Error: invalid reaction '$REACTION'. Must be one of: +1, -1, laugh, confused, heart, hooray, rocket, eyes" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
+
+# =============================================================================
+# GraphQL helpers
+# =============================================================================
+
+fetch_threads() {
+    local graphql_query='query {
+  repository(owner: "'"$OWNER"'", name: "'"$REPO_NAME"'") {
+    pullRequest(number: '"$PR_NUMBER"') {
+      headRefOid
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          originalLine
+          comments(first: 20) {
+            nodes {
+              id
+              databaseId
+              body
+              author { login }
+              createdAt
+              originalCommit { oid }
+              diffHunk
+            }
+          }
+        }
+      }
+    }
+  }
+}'
+    gh api graphql -f query="$graphql_query"
+}
+
+get_code_context() {
+    local path="$1"
+    local line="$2"
+    local commit="$3"
+    local context="$4"
+
+    local ref
+    if [[ -n "$commit" ]]; then
+        ref="${commit}:${path}"
+    else
+        ref="HEAD:${path}"
+    fi
+
+    local file_content
+    if ! file_content=$(git show "$ref" 2>/dev/null); then
+        echo ""
+        return 1
+    fi
+
+    local start=$((line - context))
+    [[ $start -lt 1 ]] && start=1
+    local end=$((line + context))
+
+    echo "$file_content" | awk -v start="$start" -v end="$end" -v target="$line" '
+        NR >= start && NR <= end {
+            prefix = (NR == target) ? ">>> " : "    "
+            printf "%4d%s%s\n", NR, prefix, $0
+        }
+    '
+}
+
+reaction_to_graphql() {
+    local reaction="$1"
+    case "$reaction" in
+        +1)       echo "THUMBS_UP" ;;
+        -1)       echo "THUMBS_DOWN" ;;
+        laugh)    echo "LAUGH" ;;
+        confused) echo "CONFUSED" ;;
+        heart)    echo "HEART" ;;
+        hooray)   echo "HOORAY" ;;
+        rocket)   echo "ROCKET" ;;
+        eyes)     echo "EYES" ;;
+    esac
+}
+
+# =============================================================================
+# Subcommand: list
+# =============================================================================
+
+cmd_list() {
+    local raw_data
+    raw_data=$(fetch_threads)
+
+    local head_commit
+    head_commit=$(echo "$raw_data" | jq -r '.data.repository.pullRequest.headRefOid')
+
+    echo "$raw_data" | jq -r '.data.repository.pullRequest.reviewThreads.nodes[] | @base64' | while read -r thread_b64; do
+        local thread
+        thread=$(echo "$thread_b64" | base64 --decode)
+
+        local is_resolved is_outdated thread_id path current_line original_line
+        is_resolved=$(echo "$thread" | jq -r '.isResolved')
+        is_outdated=$(echo "$thread" | jq -r '.isOutdated')
+        thread_id=$(echo "$thread" | jq -r '.id')
+        path=$(echo "$thread" | jq -r '.path')
+        current_line=$(echo "$thread" | jq -r '.line // empty')
+        original_line=$(echo "$thread" | jq -r '.originalLine // empty')
+
+        # Filter: resolution status
+        if [[ "$UNRESOLVED" == "true" && "$is_resolved" == "true" ]]; then
+            continue
+        fi
+
+        # Filter: reviewer
+        local first_author
+        first_author=$(echo "$thread" | jq -r '.comments.nodes[0].author.login // empty')
+        if [[ -n "$REVIEWER" && "$first_author" != "$REVIEWER" ]]; then
+            continue
+        fi
+
+        # Filter: comment ID (from URL fragment)
+        if [[ -n "$COMMENT_ID" ]]; then
+            local has_match
+            has_match=$(echo "$thread" | jq --arg cid "$COMMENT_ID" '[.comments.nodes[].databaseId] | map(tostring) | any(. == $cid)')
+            if [[ "$has_match" != "true" ]]; then
+                continue
+            fi
+        fi
+
+        # Get original commit and diff hunk
+        local original_commit diff_hunk
+        original_commit=$(echo "$thread" | jq -r '.comments.nodes[0].originalCommit.oid // empty')
+        diff_hunk=$(echo "$thread" | jq -r '.comments.nodes[0].diffHunk // empty')
+
+        # Determine code context
+        local context_line code_context context_source
+        if [[ "$is_outdated" == "true" ]]; then
+            context_line="${original_line:-1}"
+            code_context=$(get_code_context "$path" "$context_line" "$original_commit" "$CONTEXT_LINES") || true
+            if [[ -z "$code_context" && -n "$diff_hunk" ]]; then
+                code_context="$diff_hunk"
+                context_source="diff_hunk"
+            else
+                context_source="original_commit"
+            fi
+        else
+            context_line="${current_line:-$original_line}"
+            context_line="${context_line:-1}"
+            code_context=$(get_code_context "$path" "$context_line" "" "$CONTEXT_LINES") || true
+            if [[ -z "$code_context" && -n "$diff_hunk" ]]; then
+                code_context="$diff_hunk"
+                context_source="diff_hunk"
+            else
+                context_source="current"
+            fi
+        fi
+
+        # Build comments array
+        local comments
+        comments=$(echo "$thread" | jq '[.comments.nodes[] | {
+            comment_id: .id,
+            author: (.author.login // null),
+            body: .body,
+            created_at: .createdAt
+        }]')
+
+        # Output thread as JSON
+        jq -n \
+            --arg thread_id "$thread_id" \
+            --arg path "$path" \
+            --argjson current_line "${current_line:-null}" \
+            --argjson original_line "${original_line:-null}" \
+            --argjson is_resolved "$is_resolved" \
+            --argjson is_outdated "$is_outdated" \
+            --arg original_commit "$original_commit" \
+            --argjson comments "$comments" \
+            --arg code_context "$code_context" \
+            --arg context_source "$context_source" \
+            '{
+                thread_id: $thread_id,
+                path: $path,
+                current_line: $current_line,
+                original_line: $original_line,
+                is_resolved: $is_resolved,
+                is_outdated: $is_outdated,
+                original_commit: $original_commit,
+                comments: $comments,
+                code_context: $code_context,
+                context_source: $context_source
+            }'
+    done | jq -s --arg pr "$PR_NUMBER" --arg head "$head_commit" '{
+        pr_number: ($pr | tonumber),
+        head_commit: $head,
+        threads: .
+    }'
+}
+
+# =============================================================================
+# Subcommand: resolve / unresolve
+# =============================================================================
+
+resolve_thread() {
+    local node_id="$1"
+    local mutation_name="$2"
+
+    local query='mutation {
+  '"$mutation_name"'(input: {threadId: "'"$node_id"'"}) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}'
+    gh api graphql -f query="$query"
+}
+
+cmd_resolve() {
+    local mutation_name="$1"
+    local action_label
+    if [[ "$mutation_name" == "resolveReviewThread" ]]; then
+        action_label="Resolving"
+    else
+        action_label="Unresolving"
+    fi
+
+    if [[ "$ALL" == "true" ]]; then
+        echo "${action_label} all threads on ${REPO}#${PR_NUMBER}..." >&2
+        local raw_data
+        raw_data=$(fetch_threads)
+
+        local thread_ids
+        if [[ "$mutation_name" == "resolveReviewThread" ]]; then
+            thread_ids=$(echo "$raw_data" | jq -r '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == false) | .id')
+        else
+            thread_ids=$(echo "$raw_data" | jq -r '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved == true) | .id')
+        fi
+
+        if [[ -z "$thread_ids" ]]; then
+            echo "No threads to ${action_label,,}." >&2
+            return
+        fi
+
+        local count=0
+        while IFS= read -r tid; do
+            resolve_thread "$tid" "$mutation_name" > /dev/null
+            count=$((count + 1))
+        done <<< "$thread_ids"
+
+        echo "${action_label%ing}ed ${count} thread(s)." >&2
+    else
+        echo "${action_label} thread ${THREAD_ID}..." >&2
+        local result
+        result=$(resolve_thread "$THREAD_ID" "$mutation_name")
+        echo "$result" | jq .
+    fi
+}
+
+# =============================================================================
+# Subcommand: react
+# =============================================================================
+
+react_to_comment() {
+    local node_id="$1"
+    local reaction="$2"
+    local remove="$3"
+
+    local graphql_reaction
+    graphql_reaction=$(reaction_to_graphql "$reaction")
+
+    local mutation_name
+    if [[ "$remove" == "true" ]]; then
+        mutation_name="removeReaction"
+    else
+        mutation_name="addReaction"
+    fi
+
+    local query='mutation {
+  '"$mutation_name"'(input: {subjectId: "'"$node_id"'", content: '"$graphql_reaction"'}) {
+    reaction {
+      content
+    }
+    subject {
+      ... on PullRequestReviewComment {
+        id
+      }
+    }
+  }
+}'
+    gh api graphql -f query="$query"
+}
+
+cmd_react() {
+    local action_label
+    if [[ "$REMOVE_REACTION" == "true" ]]; then
+        action_label="Removing"
+    else
+        action_label="Adding"
+    fi
+
+    echo "${action_label} ${REACTION} reaction on comment ${COMMENT_NODE_ID}..." >&2
+    local result
+    result=$(react_to_comment "$COMMENT_NODE_ID" "$REACTION" "$REMOVE_REACTION")
+    echo "$result" | jq .
+}
+
+# =============================================================================
+# Main dispatch
+# =============================================================================
+
+case "$SUBCOMMAND" in
+    list)
+        cmd_list
+        ;;
+    resolve)
+        cmd_resolve "resolveReviewThread"
+        ;;
+    unresolve)
+        cmd_resolve "unresolveReviewThread"
+        ;;
+    react)
+        cmd_react
+        ;;
+esac
