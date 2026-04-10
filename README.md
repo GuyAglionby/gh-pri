@@ -1,12 +1,12 @@
 # gh-pri
 
-A `gh` CLI extension for reading, filtering, and resolving PR review threads.
+A `gh` CLI extension for reading, filtering, resolving, and responding to PR review threads.
 
 ## Why this exists
 
-The `gh` CLI has no access to inline code review threads — the comments reviewers leave on specific lines in a diff. `gh pr view --comments` shows top-level PR comments, but the line-level review threads are only available through the GraphQL API via the `reviewThreads` connection. There's also no way to resolve or unresolve threads from the terminal; that's a web UI action with no `gh` equivalent.
+The `gh` CLI has no access to inline code review threads — the comments reviewers leave on specific lines in a diff. `gh pr view --comments` shows top-level PR comments, but the line-level review threads are only available through the GraphQL API via the `reviewThreads` connection. There's also no way to resolve, reply to, or add new inline comments from the terminal; those are web UI actions with no `gh` equivalent.
 
-`gh pri` fills both gaps: read line-level review feedback with accurate code context, filter to unresolved threads or a specific reviewer, and resolve threads — all from the terminal instead of hand-rolled GraphQL.
+`gh pri` fills these gaps: read line-level review feedback with accurate code context, filter to unresolved threads or a specific reviewer, resolve threads, reply to existing conversations, and add new inline comments — all from the terminal instead of hand-rolled GraphQL.
 
 ## Features
 
@@ -15,6 +15,9 @@ The `gh` CLI has no access to inline code review threads — the comments review
 - **Filter by reviewer** (`--reviewer name`) to focus on one person's feedback.
 - **Structured JSON output** designed for programmatic consumption. See [output format](#output-format) for details.
 - **Resolve and unresolve threads** by node ID, or batch resolve/unresolve all threads on a PR with `--all`.
+- **Reply to threads** to continue review conversations from the terminal.
+- **Add inline comments** on specific file/line locations, submitted as a review immediately (not left pending).
+- **React to comments** with emoji reactions.
 - **Repository auto-detection** from git context. See [how repo detection works](#how-repo-detection-works) for details.
 
 ## Install
@@ -36,6 +39,9 @@ gh extension install .
 gh pri [list] [PR] [options]           # list threads (default)
 gh pri resolve <thread-id> [options]    # resolve a thread
 gh pri unresolve <thread-id> [options]  # unresolve a thread
+gh pri reply <thread-id> --body "text"  # reply to a thread
+gh pri comment <PR> --path <file> --line <n> --body "text"  # add inline comment
+gh pri react <comment-id> <emoji>       # react to a comment
 ```
 
 PR can be specified as a bare number (`42`), a full URL (`https://github.com/owner/repo/pull/42`), or with explicit flags (`--repo owner/repo --pr 42`). To jump to a specific thread, pass a URL with a `#discussion_r<id>` or `#r<id>` fragment. When no repo is given, it's auto-detected from git context.
@@ -63,6 +69,21 @@ gh pri resolve --all --pr 42
 
 # Unresolve all threads (e.g., to re-review after changes)
 gh pri unresolve --all --pr 42
+
+# Reply to a thread (thread_id from list output)
+gh pri reply PRT_kwDOABC123 --body "Fixed in latest commit"
+
+# Reply with body from stdin
+echo "Acknowledged" | gh pri reply PRT_kwDOABC123 -F -
+
+# Add an inline comment on a specific line
+gh pri comment 42 --path src/main.py --line 15 --body "Consider error handling here"
+
+# Multi-line comment range
+gh pri comment 42 --path src/main.py --line 20 --start-line 15 --body "This block needs refactoring"
+
+# React to a comment (comment_id from list output)
+gh pri react PRRC_kwDOABC123 +1
 ```
 
 ### Options
@@ -75,6 +96,13 @@ gh pri unresolve --all --pr 42
 | `--reviewer <name>` | Filter by reviewer login |
 | `--context <lines>` | Lines of code context (default: 5) |
 | `--all` | Resolve/unresolve all threads on the PR |
+| `-b`, `--body <text>` | Body text for reply/comment |
+| `-F`, `--body-file <file>` | Read body from file (`-` for stdin) |
+| `--path <file>` | File path for inline comment |
+| `--line <n>` | Line number for inline comment |
+| `--start-line <n>` | Start line for multi-line comment |
+| `--side <LEFT\|RIGHT>` | Diff side for inline comment (default: RIGHT) |
+| `--remove` | Remove a reaction instead of adding it |
 
 ## Under the hood
 
@@ -122,7 +150,8 @@ Each thread in the output includes a `context_source` field (`"current"`, `"orig
 ```
 
 Key fields for consumers:
-- `thread_id`: GraphQL node ID, pass to `resolve`/`unresolve`
+- `thread_id`: GraphQL node ID, pass to `resolve`/`unresolve`/`reply`
+- `comment_id`: GraphQL node ID of a comment, pass to `react`
 - `is_outdated`: if true, the code has changed since this comment was made
 - `context_source`: where the code context came from (`current`, `original_commit`, or `diff_hunk`)
 - `comments`: full conversation chain in chronological order

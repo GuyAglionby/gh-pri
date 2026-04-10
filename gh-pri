@@ -16,6 +16,9 @@ Usage:
   gh pri resolve <thread-id> [options]    Resolve a review thread
   gh pri unresolve <thread-id> [options]  Unresolve a review thread
   gh pri react <comment-id> <emoji>       React to a comment
+  gh pri reply <thread-id> --body "text"  Reply to a review thread
+  gh pri comment <PR> --path <file> --line <n> --body "text"
+                                          Add an inline review comment
 
 PR identification:
   <number>                Bare PR number (repo auto-detected from git context)
@@ -32,6 +35,8 @@ Examples:
   gh pri resolve PRT_abc123               Resolve a specific thread
   gh pri resolve --all --pr 42            Resolve all threads on PR #42
   gh pri react PRRC_abc123 +1             Add thumbs up to a comment
+  gh pri reply PRT_abc123 -b "Fixed"      Reply to a thread
+  gh pri comment 42 --path f.py --line 5 -b "Nit"  Add inline comment
 EOF
     exit 0
 }
@@ -137,6 +142,56 @@ EOF
     exit 0
 }
 
+usage_reply() {
+    cat <<'EOF'
+Usage: gh pri reply <thread-id> --body "text"
+       gh pri reply <thread-id> -F <file>
+
+Reply to an existing review thread.
+
+Arguments:
+  <thread-id>             GraphQL node ID of the thread (from list output's thread_id)
+
+Options:
+  -b, --body <text>       Reply body text
+  -F, --body-file <file>  Read body from file (use "-" for stdin)
+
+Examples:
+  gh pri reply PRT_abc123 --body "Fixed in latest commit"
+  gh pri reply PRT_abc123 -b "Done"
+  echo "LGTM" | gh pri reply PRT_abc123 -F -
+EOF
+    exit 0
+}
+
+usage_comment() {
+    cat <<'EOF'
+Usage: gh pri comment <PR> --path <file> --line <n> --body "text"
+
+Add a new inline review comment on a specific file and line.
+
+PR identification:
+  <number>                Bare PR number (repo auto-detected from git context)
+  <url>                   GitHub PR URL
+  --repo <owner/repo>     Repository (overrides auto-detection)
+  --pr <number>           PR number
+
+Options:
+  -b, --body <text>       Comment body text
+  -F, --body-file <file>  Read body from file (use "-" for stdin)
+  --path <file>           File path to comment on (relative to repo root)
+  --line <n>              Line number to comment on
+  --start-line <n>        Start line for multi-line comment range
+  --side <LEFT|RIGHT>     Diff side (default: RIGHT)
+
+Examples:
+  gh pri comment 42 --path src/main.py --line 15 --body "Consider error handling here"
+  gh pri comment --repo o/r --pr 5 --path app.js --line 10 -b "Typo"
+  gh pri comment 42 --path lib.py --line 10 --start-line 5 -b "This block needs refactoring"
+EOF
+    exit 0
+}
+
 # =============================================================================
 # Subcommand dispatch
 # =============================================================================
@@ -172,6 +227,14 @@ case "$1" in
         SUBCOMMAND="react"
         shift
         ;;
+    reply)
+        SUBCOMMAND="reply"
+        shift
+        ;;
+    comment)
+        SUBCOMMAND="comment"
+        shift
+        ;;
 esac
 
 # =============================================================================
@@ -190,6 +253,12 @@ ALL=false
 COMMENT_NODE_ID=""
 REACTION=""
 REMOVE_REACTION=false
+BODY=""
+BODY_FILE=""
+FILE_PATH=""
+LINE=""
+START_LINE=""
+SIDE=""
 
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -199,6 +268,8 @@ while [[ $# -gt 0 ]]; do
                 resolve)   usage_resolve ;;
                 unresolve) usage_unresolve ;;
                 react)     usage_react ;;
+                reply)     usage_reply ;;
+                comment)   usage_comment ;;
             esac
             ;;
         --unresolved)
@@ -229,6 +300,30 @@ while [[ $# -gt 0 ]]; do
             REMOVE_REACTION=true
             shift
             ;;
+        -b|--body)
+            BODY="${2:?--body requires a value}"
+            shift 2
+            ;;
+        -F|--body-file)
+            BODY_FILE="${2:?--body-file requires a value}"
+            shift 2
+            ;;
+        --path)
+            FILE_PATH="${2:?--path requires a value}"
+            shift 2
+            ;;
+        --line)
+            LINE="${2:?--line requires a value}"
+            shift 2
+            ;;
+        --start-line)
+            START_LINE="${2:?--start-line requires a value}"
+            shift 2
+            ;;
+        --side)
+            SIDE="${2:?--side requires a value}"
+            shift 2
+            ;;
         https://*)
             URL="$1"
             shift
@@ -255,6 +350,20 @@ while [[ $# -gt 0 ]]; do
                     echo "Error: unrecognized argument: $1" >&2
                     exit 1
                 fi
+            elif [[ "$SUBCOMMAND" == "reply" ]]; then
+                if [[ -z "$THREAD_ID" ]]; then
+                    THREAD_ID="$1"
+                else
+                    echo "Error: unrecognized argument: $1" >&2
+                    exit 1
+                fi
+            elif [[ "$SUBCOMMAND" == "comment" ]]; then
+                if [[ "$1" =~ ^[0-9]+$ && -z "$PR_NUMBER" ]]; then
+                    PR_NUMBER="$1"
+                else
+                    echo "Error: unrecognized argument: $1" >&2
+                    exit 1
+                fi
             else
                 echo "Error: unrecognized argument: $1" >&2
                 exit 1
@@ -265,13 +374,32 @@ while [[ $# -gt 0 ]]; do
 done
 
 # =============================================================================
+# Body resolution (--body / --body-file)
+# =============================================================================
+
+if [[ -n "$BODY_FILE" ]]; then
+    if [[ -n "$BODY" ]]; then
+        echo "Error: cannot combine --body and --body-file" >&2
+        exit 1
+    fi
+    if [[ "$BODY_FILE" == "-" ]]; then
+        BODY=$(cat)
+    elif [[ -f "$BODY_FILE" ]]; then
+        BODY=$(cat "$BODY_FILE")
+    else
+        echo "Error: file not found: $BODY_FILE" >&2
+        exit 1
+    fi
+fi
+
+# =============================================================================
 # Repository resolution
 # =============================================================================
 
 # Determine if repo resolution is needed for this command
 needs_repo() {
     case "$SUBCOMMAND" in
-        list) return 0 ;;
+        list|comment) return 0 ;;
         resolve|unresolve) [[ "$ALL" == "true" ]] && return 0 ;;
     esac
     return 1
@@ -356,6 +484,49 @@ case "$SUBCOMMAND" in
                 ;;
         esac
         ;;
+    reply)
+        if [[ -z "$THREAD_ID" ]]; then
+            echo "Error: thread ID is required." >&2
+            echo "Run 'gh pri reply --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -z "$BODY" ]]; then
+            echo "Error: --body or --body-file is required." >&2
+            echo "Run 'gh pri reply --help' for usage." >&2
+            exit 1
+        fi
+        ;;
+    comment)
+        if [[ -z "$PR_NUMBER" ]]; then
+            echo "Error: PR number is required. Provide a number, URL, or --pr flag." >&2
+            echo "Run 'gh pri comment --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -z "$BODY" ]]; then
+            echo "Error: --body or --body-file is required." >&2
+            echo "Run 'gh pri comment --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -z "$FILE_PATH" ]]; then
+            echo "Error: --path is required." >&2
+            echo "Run 'gh pri comment --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -z "$LINE" ]]; then
+            echo "Error: --line is required." >&2
+            echo "Run 'gh pri comment --help' for usage." >&2
+            exit 1
+        fi
+        if [[ -n "$SIDE" ]]; then
+            case "$SIDE" in
+                LEFT|RIGHT) ;;
+                *)
+                    echo "Error: --side must be LEFT or RIGHT" >&2
+                    exit 1
+                    ;;
+            esac
+        fi
+        ;;
 esac
 
 # =============================================================================
@@ -437,6 +608,17 @@ reaction_to_graphql() {
         rocket)   echo "ROCKET" ;;
         eyes)     echo "EYES" ;;
     esac
+}
+
+fetch_pr_node_id() {
+    local graphql_query='query {
+  repository(owner: "'"$OWNER"'", name: "'"$REPO_NAME"'") {
+    pullRequest(number: '"$PR_NUMBER"') {
+      id
+    }
+  }
+}'
+    gh api graphql -f query="$graphql_query" | jq -r '.data.repository.pullRequest.id'
 }
 
 # =============================================================================
@@ -660,6 +842,94 @@ cmd_react() {
 }
 
 # =============================================================================
+# Subcommand: reply
+# =============================================================================
+
+cmd_reply() {
+    echo "Replying to thread ${THREAD_ID}..." >&2
+    local result
+    result=$(gh api graphql \
+        -f query='mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+    comment {
+      id
+      body
+      author { login }
+      createdAt
+    }
+  }
+}' \
+        -f threadId="$THREAD_ID" \
+        -f body="$BODY")
+    echo "$result" | jq .
+}
+
+# =============================================================================
+# Subcommand: comment
+# =============================================================================
+
+cmd_comment() {
+    echo "Fetching PR node ID for ${REPO}#${PR_NUMBER}..." >&2
+    local pr_node_id
+    pr_node_id=$(fetch_pr_node_id)
+
+    if [[ -z "$pr_node_id" || "$pr_node_id" == "null" ]]; then
+        echo "Error: could not find PR #${PR_NUMBER} in ${REPO}" >&2
+        exit 1
+    fi
+
+    echo "Adding review comment on ${FILE_PATH}:${LINE}..." >&2
+
+    # Build the thread JSON object for DraftPullRequestReviewThread
+    local thread_json
+    thread_json=$(jq -n \
+        --arg body "$BODY" \
+        --arg path "$FILE_PATH" \
+        --argjson line "$LINE" \
+        '{body: $body, path: $path, line: $line}')
+
+    if [[ -n "$START_LINE" ]]; then
+        thread_json=$(echo "$thread_json" | jq --argjson startLine "$START_LINE" '. + {startLine: $startLine}')
+    fi
+    if [[ -n "$SIDE" ]]; then
+        thread_json=$(echo "$thread_json" | jq --arg side "$SIDE" '. + {side: $side}')
+    fi
+    if [[ -n "$START_LINE" && -n "$SIDE" ]]; then
+        thread_json=$(echo "$thread_json" | jq --arg startSide "$SIDE" '. + {startSide: $startSide}')
+    fi
+
+    local threads_json
+    threads_json=$(echo "$thread_json" | jq -s '.')
+
+    local query='mutation($prId: ID!, $event: PullRequestReviewEvent!, $threads: [DraftPullRequestReviewThread!]) {
+  addPullRequestReview(input: {pullRequestId: $prId, event: $event, threads: $threads}) {
+    pullRequestReview {
+      id
+      state
+      comments(first: 1) {
+        nodes {
+          id
+          body
+          path
+          author { login }
+          createdAt
+        }
+      }
+    }
+  }
+}'
+
+    local result
+    result=$(jq -n \
+        --arg query "$query" \
+        --arg prId "$pr_node_id" \
+        --argjson threads "$threads_json" \
+        '{query: $query, variables: {prId: $prId, event: "COMMENT", threads: $threads}}' \
+        | gh api graphql --input -)
+    echo "$result" | jq .
+}
+
+# =============================================================================
 # Main dispatch
 # =============================================================================
 
@@ -675,5 +945,11 @@ case "$SUBCOMMAND" in
         ;;
     react)
         cmd_react
+        ;;
+    reply)
+        cmd_reply
+        ;;
+    comment)
+        cmd_comment
         ;;
 esac
